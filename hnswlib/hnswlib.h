@@ -59,7 +59,7 @@ namespace hnswlib {
     }
 
     template<typename MTYPE>
-    using DISTFUNC = MTYPE(*)(const void *, const void *, const void *);
+    using DISTFUNC = MTYPE(*)(const void *, const void *, const void *, const void *, const void *);
 
 
     template<typename MTYPE>
@@ -111,7 +111,10 @@ namespace hnswlib {
 
 }
 
-#include "space_l2.h"
-#include "space_ip.h"
-#include "bruteforce.h"
+// #include "space_l2.h"
+// #include "space_ip.h"
+// #include "space_hamming.h"
+#include "space_tanimoto.h"
+// #include "space_tanimoto_fast.h"
+// #include "bruteforce.h"
 #include "hnswalg.h"

@@ -8,10 +8,16 @@
 #include <assert.h>
 #include <unordered_set>
 #include <list>
+#include <unordered_map>
+#include <fstream>
+#include <mutex>
+#include <algorithm>
 
 namespace hnswlib {
     typedef unsigned int tableint;
     typedef unsigned int linklistsizeint;
+    // typedef unsigned int setbitint;
+    typedef size_t setbitint;
 
     template<typename dist_t>
     class HierarchicalNSW : public AlgorithmInterface<dist_t> {
@@ -42,9 +48,10 @@ namespace hnswlib {
             update_probability_generator_.seed(random_seed + 1);
 
             size_links_level0_ = maxM0_ * sizeof(tableint) + sizeof(linklistsizeint);
-            size_data_per_element_ = size_links_level0_ + data_size_ + sizeof(labeltype);
-            offsetData_ = size_links_level0_;
-            label_offset_ = size_links_level0_ + data_size_;
+            size_data_per_element_ = size_links_level0_ + sizeof(setbitint) + data_size_ + sizeof(labeltype);
+            setbit_offset_ = size_links_level0_;
+            offsetData_ = size_links_level0_ + sizeof(setbitint);
+            label_offset_ = size_links_level0_ + sizeof(setbitint) + data_size_;
             offsetLevel0_ = 0;
 
             data_level0_memory_ = (char *) malloc(max_elements_ * size_data_per_element_);
@@ -119,7 +126,7 @@ namespace hnswlib {
 
         size_t data_size_;
 
-        size_t label_offset_;
+        size_t label_offset_, setbit_offset_;
         DISTFUNC<dist_t> fstdistfunc_;
         void *dist_func_param_;
         std::unordered_map<labeltype, tableint> label_lookup_;
@@ -145,10 +152,31 @@ namespace hnswlib {
             return (data_level0_memory_ + internal_id * size_data_per_element_ + offsetData_);
         }
 
+        inline setbitint *getSetBitByInternalId(tableint internal_id) const {
+            return (setbitint *) (data_level0_memory_ + internal_id * size_data_per_element_ + setbit_offset_);
+        }
+
         int getRandomLevel(double reverse_size) {
             std::uniform_real_distribution<double> distribution(0.0, 1.0);
             double r = -log(distribution(level_generator_)) * reverse_size;
             return (int) r;
+        }
+
+        // THIS METHOD MIGHT NOT WORK FOR INDEX THAT ISN'T UINT8?
+        setbitint getNumSetBit(const void *__restrict pVect1, const void *__restrict qty_ptr) const {
+            size_t qty = *((size_t *) qty_ptr);
+            const unsigned char *a = (const unsigned char *) pVect1;
+            setbitint count = 0;
+
+            for (size_t i = 0; i < qty; i++) {
+                unsigned char _a = a[i];
+                // Count set bits in and_result using Brian Kernighan's algorithm
+                while (_a) {
+                    ++count;
+                    _a &= _a - 1;
+                }
+            }
+            return count;
         }
 
 
@@ -161,9 +189,11 @@ namespace hnswlib {
             std::priority_queue<std::pair<dist_t, tableint>, std::vector<std::pair<dist_t, tableint>>, CompareByFirst> top_candidates;
             std::priority_queue<std::pair<dist_t, tableint>, std::vector<std::pair<dist_t, tableint>>, CompareByFirst> candidateSet;
 
+            setbitint numSetBit = getNumSetBit(data_point, dist_func_param_);
+
             dist_t lowerBound;
             if (!isMarkedDeleted(ep_id)) {
-                dist_t dist = fstdistfunc_(data_point, getDataByInternalId(ep_id), dist_func_param_);
+                dist_t dist = fstdistfunc_(data_point, &numSetBit, getDataByInternalId(ep_id), getSetBitByInternalId(ep_id), dist_func_param_);
                 top_candidates.emplace(dist, ep_id);
                 lowerBound = dist;
                 candidateSet.emplace(-dist, ep_id);
@@ -211,7 +241,7 @@ namespace hnswlib {
                     visited_array[candidate_id] = visited_array_tag;
                     char *currObj1 = (getDataByInternalId(candidate_id));
 
-                    dist_t dist1 = fstdistfunc_(data_point, currObj1, dist_func_param_);
+                    dist_t dist1 = fstdistfunc_(data_point, &numSetBit, currObj1, getSetBitByInternalId(candidate_id), dist_func_param_);
                     if (top_candidates.size() < ef_construction_ || lowerBound > dist1) {
                         candidateSet.emplace(-dist1, candidate_id);
 #ifdef USE_SSE
@@ -247,9 +277,11 @@ namespace hnswlib {
             std::priority_queue<std::pair<dist_t, tableint>, std::vector<std::pair<dist_t, tableint>>, CompareByFirst> top_candidates;
             std::priority_queue<std::pair<dist_t, tableint>, std::vector<std::pair<dist_t, tableint>>, CompareByFirst> candidate_set;
 
+            setbitint numSetBit = getNumSetBit(data_point, dist_func_param_);
+
             dist_t lowerBound;
             if (!has_deletions || !isMarkedDeleted(ep_id)) {
-                dist_t dist = fstdistfunc_(data_point, getDataByInternalId(ep_id), dist_func_param_);
+                dist_t dist = fstdistfunc_(data_point, &numSetBit, getDataByInternalId(ep_id), getSetBitByInternalId(ep_id), dist_func_param_);
                 lowerBound = dist;
                 top_candidates.emplace(dist, ep_id);
                 candidate_set.emplace(-dist, ep_id);
@@ -298,7 +330,7 @@ namespace hnswlib {
                         visited_array[candidate_id] = visited_array_tag;
 
                         char *currObj1 = (getDataByInternalId(candidate_id));
-                        dist_t dist = fstdistfunc_(data_point, currObj1, dist_func_param_);
+                        dist_t dist = fstdistfunc_(data_point, &numSetBit, currObj1, getSetBitByInternalId(candidate_id), dist_func_param_);
 
                         if (top_candidates.size() < ef || lowerBound > dist) {
                             candidate_set.emplace(-dist, candidate_id);
@@ -350,7 +382,9 @@ namespace hnswlib {
                 for (std::pair<dist_t, tableint> second_pair : return_list) {
                     dist_t curdist =
                             fstdistfunc_(getDataByInternalId(second_pair.second),
+                                         getSetBitByInternalId(second_pair.second),
                                          getDataByInternalId(curent_pair.second),
+                                         getSetBitByInternalId(curent_pair.second),
                                          dist_func_param_);;
                     if (curdist < dist_to_query) {
                         good = false;
@@ -462,7 +496,7 @@ namespace hnswlib {
                         setListCount(ll_other, sz_link_list_other + 1);
                     } else {
                         // finding the "weakest" element to replace it with the new one
-                        dist_t d_max = fstdistfunc_(getDataByInternalId(cur_c), getDataByInternalId(selectedNeighbors[idx]),
+                        dist_t d_max = fstdistfunc_(getDataByInternalId(cur_c), getSetBitByInternalId(cur_c), getDataByInternalId(selectedNeighbors[idx]), getSetBitByInternalId(selectedNeighbors[idx]),
                                                     dist_func_param_);
                         // Heuristic:
                         std::priority_queue<std::pair<dist_t, tableint>, std::vector<std::pair<dist_t, tableint>>, CompareByFirst> candidates;
@@ -470,7 +504,8 @@ namespace hnswlib {
 
                         for (size_t j = 0; j < sz_link_list_other; j++) {
                             candidates.emplace(
-                                    fstdistfunc_(getDataByInternalId(data[j]), getDataByInternalId(selectedNeighbors[idx]),
+                                    fstdistfunc_(getDataByInternalId(data[j]), getSetBitByInternalId(data[j]),
+                                                 getDataByInternalId(selectedNeighbors[idx]), getSetBitByInternalId(selectedNeighbors[idx]),
                                                  dist_func_param_), data[j]);
                         }
 
@@ -515,7 +550,8 @@ namespace hnswlib {
             std::priority_queue<std::pair<dist_t, tableint  >> top_candidates;
             if (cur_element_count == 0) return top_candidates;
             tableint currObj = enterpoint_node_;
-            dist_t curdist = fstdistfunc_(query_data, getDataByInternalId(enterpoint_node_), dist_func_param_);
+            setbitint numSetBit = getNumSetBit(query_data, dist_func_param_);
+            dist_t curdist = fstdistfunc_(query_data, &numSetBit, getDataByInternalId(enterpoint_node_), getSetBitByInternalId(enterpoint_node_), dist_func_param_);
 
             for (size_t level = maxlevel_; level > 0; level--) {
                 bool changed = true;
@@ -529,7 +565,7 @@ namespace hnswlib {
                         tableint cand = datal[i];
                         if (cand < 0 || cand > max_elements_)
                             throw std::runtime_error("cand error");
-                        dist_t d = fstdistfunc_(query_data, getDataByInternalId(cand), dist_func_param_);
+                        dist_t d = fstdistfunc_(query_data, &numSetBit, getDataByInternalId(cand), getSetBitByInternalId(cand), dist_func_param_);
 
                         if (d < curdist) {
                             curdist = d;
@@ -881,7 +917,7 @@ namespace hnswlib {
                         if (cand == neigh)
                             continue;
 
-                        dist_t distance = fstdistfunc_(getDataByInternalId(neigh), getDataByInternalId(cand), dist_func_param_);
+                        dist_t distance = fstdistfunc_(getDataByInternalId(neigh), getSetBitByInternalId(neigh), getDataByInternalId(cand), getDataByInternalId(cand), dist_func_param_);
                         if (candidates.size() < elementsToKeep) {
                             candidates.emplace(distance, cand);
                         } else {
@@ -915,8 +951,9 @@ namespace hnswlib {
 
         void repairConnectionsForUpdate(const void *dataPoint, tableint entryPointInternalId, tableint dataPointInternalId, int dataPointLevel, int maxLevel) {
             tableint currObj = entryPointInternalId;
+            setbitint numSetBit = getNumSetBit(dataPoint, dist_func_param_);
             if (dataPointLevel < maxLevel) {
-                dist_t curdist = fstdistfunc_(dataPoint, getDataByInternalId(currObj), dist_func_param_);
+                dist_t curdist = fstdistfunc_(dataPoint, &numSetBit, getDataByInternalId(currObj), getSetBitByInternalId(currObj), dist_func_param_);
                 for (int level = maxLevel; level > dataPointLevel; level--) {
                     bool changed = true;
                     while (changed) {
@@ -934,7 +971,7 @@ namespace hnswlib {
                             _mm_prefetch(getDataByInternalId(*(datal + i + 1)), _MM_HINT_T0);
 #endif
                             tableint cand = datal[i];
-                            dist_t d = fstdistfunc_(dataPoint, getDataByInternalId(cand), dist_func_param_);
+                            dist_t d = fstdistfunc_(dataPoint, &numSetBit, getDataByInternalId(cand), getSetBitByInternalId(cand), dist_func_param_);
                             if (d < curdist) {
                                 curdist = d;
                                 currObj = cand;
@@ -965,7 +1002,7 @@ namespace hnswlib {
                 if (filteredTopCandidates.size() > 0) {
                     bool epDeleted = isMarkedDeleted(entryPointInternalId);
                     if (epDeleted) {
-                        filteredTopCandidates.emplace(fstdistfunc_(dataPoint, getDataByInternalId(entryPointInternalId), dist_func_param_), entryPointInternalId);
+                        filteredTopCandidates.emplace(fstdistfunc_(dataPoint, &numSetBit, getDataByInternalId(entryPointInternalId), getSetBitByInternalId(entryPointInternalId), dist_func_param_), entryPointInternalId);
                         if (filteredTopCandidates.size() > ef_construction_)
                             filteredTopCandidates.pop();
                     }
@@ -1020,7 +1057,7 @@ namespace hnswlib {
             std::unique_lock <std::mutex> lock_el_update(link_list_update_locks_[(cur_c & (max_update_element_locks - 1))]);
             std::unique_lock <std::mutex> lock_el(link_list_locks_[cur_c]);
             int curlevel = getRandomLevel(mult_);
-            if (level > 0)
+            if (level >= 0)
                 curlevel = level;
 
             element_levels_[cur_c] = curlevel;
@@ -1040,6 +1077,9 @@ namespace hnswlib {
             memcpy(getExternalLabeLp(cur_c), &label, sizeof(labeltype));
             memcpy(getDataByInternalId(cur_c), data_point, data_size_);
 
+            // Initialzation of the number of set bits
+            setbitint numSetBit = getNumSetBit(data_point, dist_func_param_);
+            memcpy(getSetBitByInternalId(cur_c), &numSetBit, sizeof(setbitint));
 
             if (curlevel) {
                 linkLists_[cur_c] = (char *) malloc(size_links_per_element_ * curlevel + 1);
@@ -1051,8 +1091,7 @@ namespace hnswlib {
             if ((signed)currObj != -1) {
 
                 if (curlevel < maxlevelcopy) {
-
-                    dist_t curdist = fstdistfunc_(data_point, getDataByInternalId(currObj), dist_func_param_);
+                    dist_t curdist = fstdistfunc_(data_point, &numSetBit, getDataByInternalId(currObj), getSetBitByInternalId(currObj), dist_func_param_);
                     for (int level = maxlevelcopy; level > curlevel; level--) {
 
 
@@ -1069,7 +1108,7 @@ namespace hnswlib {
                                 tableint cand = datal[i];
                                 if (cand < 0 || cand > max_elements_)
                                     throw std::runtime_error("cand error");
-                                dist_t d = fstdistfunc_(data_point, getDataByInternalId(cand), dist_func_param_);
+                                dist_t d = fstdistfunc_(data_point, &numSetBit, getDataByInternalId(cand), getSetBitByInternalId(cand), dist_func_param_);
                                 if (d < curdist) {
                                     curdist = d;
                                     currObj = cand;
@@ -1088,7 +1127,7 @@ namespace hnswlib {
                     std::priority_queue<std::pair<dist_t, tableint>, std::vector<std::pair<dist_t, tableint>>, CompareByFirst> top_candidates = searchBaseLayer(
                             currObj, data_point, level);
                     if (epDeleted) {
-                        top_candidates.emplace(fstdistfunc_(data_point, getDataByInternalId(enterpoint_copy), dist_func_param_), enterpoint_copy);
+                        top_candidates.emplace(fstdistfunc_(data_point, &numSetBit, getDataByInternalId(enterpoint_copy), getSetBitByInternalId(enterpoint_copy), dist_func_param_), enterpoint_copy);
                         if (top_candidates.size() > ef_construction_)
                             top_candidates.pop();
                     }
@@ -1117,7 +1156,9 @@ namespace hnswlib {
             if (cur_element_count == 0) return result;
 
             tableint currObj = enterpoint_node_;
-            dist_t curdist = fstdistfunc_(query_data, getDataByInternalId(enterpoint_node_), dist_func_param_);
+            setbitint numSetBit = getNumSetBit(query_data, dist_func_param_);
+
+            dist_t curdist = fstdistfunc_(query_data, &numSetBit, getDataByInternalId(enterpoint_node_), getDataByInternalId(enterpoint_node_), dist_func_param_);
 
             for (int level = maxlevel_; level > 0; level--) {
                 bool changed = true;
@@ -1135,7 +1176,8 @@ namespace hnswlib {
                         tableint cand = datal[i];
                         if (cand < 0 || cand > max_elements_)
                             throw std::runtime_error("cand error");
-                        dist_t d = fstdistfunc_(query_data, getDataByInternalId(cand), dist_func_param_);
+
+                        dist_t d = fstdistfunc_(query_data, &numSetBit, getDataByInternalId(cand), getDataByInternalId(cand), dist_func_param_);
 
                         if (d < curdist) {
                             curdist = d;

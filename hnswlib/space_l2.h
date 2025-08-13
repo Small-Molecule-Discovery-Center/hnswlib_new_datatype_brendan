@@ -15,13 +15,23 @@ namespace hnswlib {
         data_t *a = (data_t *) pVect1;
         data_t *b = (data_t *) pVect2;
 
+        // std::cerr << "pvect1\n";
+        // for (size_t i=0; i<8; ++i){
+        //     std::cerr << a[i] << " ";
+        // }
+
         qty = qty / K;
+
+        // std::cerr << "K\n";
+        // std::cerr << K;
 
         for (size_t i = 0; i < qty; i++) {
             for (size_t j = 0; j < K; j++) {
                 const size_t index = (i * K) + j;
                 const dist_t _a = a[index];
                 const dist_t _b = b[index];
+                // std::cerr << "_a\n"; 
+                // std::cerr << _a << std::endl;
                 res += (_a - _b) * (_a - _b);
             }
         }

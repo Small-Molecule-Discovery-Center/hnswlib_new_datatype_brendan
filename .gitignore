@@ -9,3 +9,4 @@ var/
 .idea/
 .vscode/
 
+**/.ipynb_checkpoints/**
